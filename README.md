@@ -27,7 +27,7 @@ DB_NAME=regagent
 DB_USER=postgres
 DB_PASSWORD=your_postgres_password_here
 DB_SSL_MODE=Prefer
-ASPNETCORE_URLS=http://localhost:5080
+ASPNETCORE_URLS=http://localhost:9000
 ```
 
 ## Database & EF Core Migrations
@@ -61,13 +61,13 @@ Using Docker Compose (starts both PostgreSQL and ServerBot, auto-applying EF Cor
 docker compose up --build
 ```
 
-ServerBot will be available at `http://localhost:5080` (override with `SERVERBOT_PORT`).
+ServerBot will be available at `http://localhost:9000` (override with `SERVERBOT_PORT`).
 
 To build and run only the ServerBot container against an existing PostgreSQL database:
 
 ```bash
 docker build -t serverbot .
-docker run --rm -p 5080:8080 --env-file .env -e ASPNETCORE_URLS=http://+:8080 serverbot
+docker run --rm -p 9000:9000 --env-file .env -e ASPNETCORE_URLS=http://+:9000 serverbot
 ```
 
 ## HTTP API Endpoints

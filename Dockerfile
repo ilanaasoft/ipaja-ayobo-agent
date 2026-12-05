@@ -14,10 +14,10 @@ RUN dotnet publish ServerBot.csproj -c Release -o /app/publish --no-restore
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
 
-ENV ASPNETCORE_URLS=http://+:8080
+ENV ASPNETCORE_URLS=http://+:9000
 ENV DOTNET_ENVIRONMENT=Production
 
-EXPOSE 8080
+EXPOSE 9000
 
 COPY --from=build /app/publish ./
 
