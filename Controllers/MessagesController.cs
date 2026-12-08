@@ -18,9 +18,15 @@ public sealed class MessagesController : ControllerBase
     [HttpGet]
     public async Task<IActionResult> GetMessages(
         [FromQuery] string? status,
+        [FromQuery] string? channel,
         [FromQuery] int? limit,
         CancellationToken ct)
     {
+        if (!TryParseOptionalChannel(channel, out var normalizedChannel, out var channelError))
+        {
+            return channelError!;
+        }
+
         MessageDeliveryStatus? parsedStatus = null;
         if (!string.IsNullOrWhiteSpace(status))
         {
@@ -44,29 +50,44 @@ public sealed class MessagesController : ControllerBase
         }
 
         int? clampedLimit = limit.HasValue ? Math.Clamp(limit.Value, 1, 1000) : null;
-        var messages = await _store.GetAllAsync(parsedStatus, clampedLimit, ct);
+        var messages = await _store.GetAllAsync(parsedStatus, clampedLimit, normalizedChannel, ct);
         return Ok(messages);
     }
 
     [HttpGet("awaiting-confirmation")]
-    public async Task<IActionResult> GetAwaitingConfirmation(CancellationToken ct)
+    public async Task<IActionResult> GetAwaitingConfirmation([FromQuery] string? channel, CancellationToken ct)
     {
-        var awaiting = await _store.GetAwaitingConfirmationAsync(ct);
+        if (!TryParseOptionalChannel(channel, out var normalizedChannel, out var channelError))
+        {
+            return channelError!;
+        }
+
+        var awaiting = await _store.GetAwaitingConfirmationAsync(normalizedChannel, ct);
         return Ok(awaiting);
     }
 
     [HttpGet("unread")]
-    public async Task<IActionResult> GetUnread(CancellationToken ct)
+    public async Task<IActionResult> GetUnread([FromQuery] string? channel, CancellationToken ct)
     {
-        var unread = await _store.GetUnreadAsync(ct);
+        if (!TryParseOptionalChannel(channel, out var normalizedChannel, out var channelError))
+        {
+            return channelError!;
+        }
+
+        var unread = await _store.GetUnreadAsync(normalizedChannel, ct);
         return Ok(unread);
     }
 
     [HttpGet("read")]
-    public async Task<IActionResult> GetRead([FromQuery] int? limit, CancellationToken ct)
+    public async Task<IActionResult> GetRead([FromQuery] string? channel, [FromQuery] int? limit, CancellationToken ct)
     {
+        if (!TryParseOptionalChannel(channel, out var normalizedChannel, out var channelError))
+        {
+            return channelError!;
+        }
+
         var count = Math.Clamp(limit ?? 50, 1, 500);
-        var read = await _store.GetReadAsync(count, ct);
+        var read = await _store.GetReadAsync(count, normalizedChannel, ct);
         return Ok(read);
     }
 
@@ -100,6 +121,7 @@ public sealed class MessagesController : ControllerBase
             MarkAsReadOutcome.AlreadyRead => Ok(new
             {
                 id = result.Message!.Id,
+                channel = result.Message.Channel,
                 status = result.Message.Status,
                 alreadyRead = true,
                 readAtUtc = result.Message.ReadAtUtc,
@@ -108,11 +130,36 @@ public sealed class MessagesController : ControllerBase
             _ => Ok(new
             {
                 id = result.Message!.Id,
+                channel = result.Message.Channel,
                 status = result.Message.Status,
                 alreadyRead = false,
                 readAtUtc = result.Message.ReadAtUtc,
                 message = result.Message
             })
         };
+    }
+
+    private bool TryParseOptionalChannel(string? channel, out string? normalizedChannel, out IActionResult? errorResult)
+    {
+        if (string.IsNullOrWhiteSpace(channel))
+        {
+            normalizedChannel = null;
+            errorResult = null;
+            return true;
+        }
+
+        if (TelegramChannels.TryNormalize(channel, out var normalized))
+        {
+            normalizedChannel = normalized;
+            errorResult = null;
+            return true;
+        }
+
+        normalizedChannel = null;
+        errorResult = BadRequest(new
+        {
+            error = $"Invalid channel '{channel}'. Valid values are: {string.Join(", ", TelegramChannels.All)}."
+        });
+        return false;
     }
 }

@@ -13,25 +13,29 @@ public sealed class GeminiFormExtractor : IGeminiFormExtractor
 
     private const string ExtractionInstruction = """
         Examine the uploaded form image carefully. It may be a printed or handwritten registration form, application form, slip, receipt, ID card, or document.
-        Extract ALL details on the form so they can be formatted strictly as "Form Field: Form Value" lines:
+        Form layouts and field sets may change over time — do NOT assume a fixed template. Intelligently discover and extract ALL visible details and fields on the form so they can be formatted cleanly as "Form Field: Form Value" lines:
         1. formTitle: The main heading or title printed on the form (or null if none).
         2. formType: The category of form/document (e.g., "Registration Form", "Application Form", "Receipt", "ID Card").
-        3. fields: Every single visible detail and field on the form in top-to-bottom reading order (including registration/reference numbers, dates, personal details, contact info, selections, etc.):
-           - label: Clean field name WITHOUT a trailing colon (e.g. "Full Name", "Phone Number", "Gender", "Date").
-           - value: The filled, handwritten, typed, or selected value for that field (single line, no line breaks). For checkboxes/options, use the selected option(s). If left blank on the form, set value to null.
+        3. phCode: Look carefully anywhere on the form (labeled fields, header, top corners, boxes, stamps, or margins) for a PH Code / Peace House Code (e.g., labeled "PH Code", "PHCode", "PH-Code", "P.H. Code", "PH No", "PH Number", "PH ID", "Peace House Code", or a handwritten/stamped PH code). Set phCode to the exact value preserving letters, digits, hyphens, or slashes — or null if blank or not present on the form. NEVER invent or guess a PH Code.
+        4. profession: Look for the person's Profession / Occupation / Vocation / Job Title / Career / Trade on the form. Set profession to the extracted value — or null if blank or not present on the form. NEVER invent or guess a Profession.
+        5. fields: Every single visible detail and field on the form in top-to-bottom reading order (including PH Code, Profession/Occupation, registration/reference numbers, dates, personal details, contact info, selections, and any newly added or custom form fields):
+           - key: A stable semantic camelCase key for the field. Always use "phCode" for any PH Code variant and "profession" for any Profession/Occupation/Vocation/Job variant; use clear standard camelCase keys for common fields (e.g., "fullName", "phoneNumber", "email", "gender", "dateOfBirth", "address", "maritalStatus"); and generate a concise, descriptive camelCase key for any new, renamed, or custom field.
+           - label: Clean, human-readable field name WITHOUT a trailing colon (e.g., "PH Code", "Full Name", "Profession", "Phone Number", "Gender", "Date"). If a PH Code or other clear detail appears in an unlabeled header/box/corner, give it an appropriate clean label (e.g., "PH Code").
+           - value: The filled, handwritten, typed, or selected value for that field (single line, no line breaks). For checkboxes/radio/circled options, use the selected option(s). For split/boxed values (like Day/Month/Year or character boxes), combine cleanly. If a field is present on the form but left blank, set value to null.
            - section: Optional section heading if the field is grouped under a section.
-        4. summary: A brief summary of the form.
-        5. rawText: Full transcription of all visible printed and handwritten text.
+        6. summary: A brief summary of the form.
+        7. rawText: Full transcription of all visible printed and handwritten text.
         """;
 
     private const string CorrectionInstruction = """
         You are updating an extracted form JSON based on the user's correction or edit message.
         Rules:
-        1. Apply all changes, corrections, additions, or removals requested by the user accurately.
-        2. Users may reference fields by name (case-insensitive or partial match), by 1-based field number (e.g. "1: John Doe" or "change #2 to ..."), or in natural language.
-        3. Keep every other existing field, section, formTitle, formType, and rawText unchanged unless the user explicitly asks to change them.
-        4. Update summary so it reflects the corrected form details.
-        5. Return the complete updated form JSON matching the schema.
+        1. Apply all changes, corrections, additions, renames, or removals requested by the user accurately.
+        2. Match fields intelligently by semantic meaning, alias, partial/case-insensitive name, canonical key (e.g., "phcode", "ph code", "P.H. Code", "Peace House Code" all map to key "phCode"; "profession", "occupation", "vocation", "job" all map to key "profession"), 1-based field number (e.g. "1: John Doe" or "change #2 to ..."), or natural language. Do not create duplicate fields when the user uses an alias for an existing field.
+        3. Keep every other existing field, key, section, formTitle, formType, and rawText unchanged unless the user explicitly asks to change them.
+        4. Ensure every field has a clean semantic camelCase key (using "phCode" for PH Code and "profession" for Profession/Occupation) and keep top-level phCode and profession synchronized with their corresponding fields (or null if cleared/absent).
+        5. Update summary so it reflects the corrected form details.
+        6. Return the complete updated form JSON matching the schema.
         """;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -48,6 +52,8 @@ public sealed class GeminiFormExtractor : IGeminiFormExtractor
         {
             formTitle = new { type = "STRING", nullable = true },
             formType = new { type = "STRING", nullable = true },
+            phCode = new { type = "STRING", nullable = true },
+            profession = new { type = "STRING", nullable = true },
             summary = new { type = "STRING", nullable = true },
             rawText = new { type = "STRING", nullable = true },
             fields = new
@@ -58,6 +64,7 @@ public sealed class GeminiFormExtractor : IGeminiFormExtractor
                     type = "OBJECT",
                     properties = new
                     {
+                        key = new { type = "STRING", nullable = true },
                         label = new { type = "STRING" },
                         value = new { type = "STRING", nullable = true },
                         section = new { type = "STRING", nullable = true }
@@ -151,6 +158,7 @@ public sealed class GeminiFormExtractor : IGeminiFormExtractor
             .Select((f, idx) => new
             {
                 number = idx + 1,
+                key = f.Key,
                 label = f.Label,
                 value = f.Value,
                 section = f.Section
@@ -161,6 +169,8 @@ public sealed class GeminiFormExtractor : IGeminiFormExtractor
         {
             formTitle = currentForm.FormTitle,
             formType = currentForm.FormType,
+            phCode = currentForm.PhCode,
+            profession = currentForm.Profession,
             summary = currentForm.Summary,
             rawText = currentForm.RawText,
             fields = numberedFields
@@ -344,12 +354,56 @@ public sealed class GeminiFormExtractor : IGeminiFormExtractor
                     continue;
                 }
 
+                var canonicalKey = ExtractedFormData.ResolveCanonicalKey(item.Key, label);
                 fieldItems.Add(new ExtractedFormField
                 {
-                    Label = label,
+                    Label = ExtractedFormData.PrettifyLabel(label, canonicalKey),
+                    Key = canonicalKey,
                     Value = string.IsNullOrWhiteSpace(item.Value) ? null : item.Value.Trim(),
                     Section = string.IsNullOrWhiteSpace(item.Section) ? null : ExtractedFormData.NormalizeLabel(item.Section)
                 });
+            }
+        }
+
+        var topLevelPhCode = CleanNullable(raw.PhCode);
+        if (!string.IsNullOrWhiteSpace(topLevelPhCode))
+        {
+            var existingPhField = fieldItems.FirstOrDefault(f =>
+                string.Equals(f.Key, ExtractedFormData.PhCodeCanonicalKey, StringComparison.OrdinalIgnoreCase));
+
+            if (existingPhField is null)
+            {
+                fieldItems.Insert(0, new ExtractedFormField
+                {
+                    Label = "PH Code",
+                    Key = ExtractedFormData.PhCodeCanonicalKey,
+                    Value = topLevelPhCode
+                });
+            }
+            else if (string.IsNullOrWhiteSpace(existingPhField.Value))
+            {
+                existingPhField.Value = topLevelPhCode;
+            }
+        }
+
+        var topLevelProfession = CleanNullable(raw.Profession);
+        if (!string.IsNullOrWhiteSpace(topLevelProfession))
+        {
+            var existingProfessionField = fieldItems.FirstOrDefault(f =>
+                string.Equals(f.Key, ExtractedFormData.ProfessionCanonicalKey, StringComparison.OrdinalIgnoreCase));
+
+            if (existingProfessionField is null)
+            {
+                fieldItems.Add(new ExtractedFormField
+                {
+                    Label = "Profession",
+                    Key = ExtractedFormData.ProfessionCanonicalKey,
+                    Value = topLevelProfession
+                });
+            }
+            else if (string.IsNullOrWhiteSpace(existingProfessionField.Value))
+            {
+                existingProfessionField.Value = topLevelProfession;
             }
         }
 
@@ -357,6 +411,8 @@ public sealed class GeminiFormExtractor : IGeminiFormExtractor
         {
             FormTitle = CleanNullable(raw.FormTitle),
             FormType = CleanNullable(raw.FormType),
+            PhCode = topLevelPhCode,
+            Profession = topLevelProfession,
             Summary = CleanNullable(raw.Summary),
             RawText = CleanNullable(raw.RawText),
             FieldItems = fieldItems,
@@ -394,6 +450,8 @@ public sealed class GeminiFormExtractor : IGeminiFormExtractor
     {
         public string? FormTitle { get; set; }
         public string? FormType { get; set; }
+        public string? PhCode { get; set; }
+        public string? Profession { get; set; }
         public string? Summary { get; set; }
         public string? RawText { get; set; }
         public List<GeminiFieldItem>? Fields { get; set; }
@@ -401,6 +459,7 @@ public sealed class GeminiFormExtractor : IGeminiFormExtractor
 
     private sealed class GeminiFieldItem
     {
+        public string? Key { get; set; }
         public string? Label { get; set; }
         public string? Value { get; set; }
         public string? Section { get; set; }

@@ -10,9 +10,11 @@ using Telegram.Bot.Types.ReplyMarkups;
 namespace ServerBot.Services;
 
 public sealed record BotStatus(
+    string Channel,
     bool IsActive,
     string Mode,
     string? WebhookUrl,
+    bool HasWebhookSecret,
     long? BotId,
     string? Username,
     string? FirstName,
@@ -20,8 +22,10 @@ public sealed record BotStatus(
 
 public sealed record BotTokenUpdateResult(
     bool Success,
+    string Channel,
     string? Mode = null,
     string? WebhookUrl = null,
+    bool HasWebhookSecret = false,
     long? BotId = null,
     string? Username = null,
     string? FirstName = null,
@@ -29,7 +33,11 @@ public sealed record BotTokenUpdateResult(
 
 public sealed class TelegramListenerService : BackgroundService
 {
-    public const string BotTokenSettingKey = "telegram_bot_token";
+    public const string LegacyBotTokenSettingKey = "telegram_bot_token";
+
+    public static string GetTokenSettingKey(string channel) => $"telegram_bot_token_{channel}";
+    public static string GetWebhookUrlSettingKey(string channel) => $"telegram_webhook_url_{channel}";
+    public static string GetWebhookSecretSettingKey(string channel) => $"telegram_webhook_secret_{channel}";
 
     private static readonly UpdateType[] AllowedUpdateTypes =
     [
@@ -68,27 +76,51 @@ public sealed class TelegramListenerService : BackgroundService
         int PromptMessageId,
         DateTimeOffset CreatedAtUtc);
 
+    private sealed class ChannelRuntime
+    {
+        public ChannelRuntime(string channel)
+        {
+            Channel = channel;
+        }
+
+        public string Channel { get; }
+        public SemaphoreSlim SwitchLock { get; } = new(1, 1);
+        public CancellationTokenSource? PollingCts { get; set; }
+        public ITelegramBotClient? BotClient { get; set; }
+        public string? ActiveToken { get; set; }
+
+        public bool IsActive { get; set; }
+        public string Mode { get; set; } = "inactive";
+        public string? WebhookUrl { get; set; }
+        public string? WebhookSecret { get; set; }
+        public long? BotId { get; set; }
+        public string? BotUsername { get; set; }
+        public string? BotFirstName { get; set; }
+        public string? LastError { get; set; }
+
+        public BotStatus ToStatus() => new(
+            Channel,
+            IsActive,
+            Mode,
+            WebhookUrl,
+            !string.IsNullOrWhiteSpace(WebhookSecret),
+            BotId,
+            BotUsername,
+            BotFirstName,
+            LastError);
+    }
+
     private readonly ServerBotOptions _options;
     private readonly IMessageStore _store;
     private readonly DatabaseService _database;
     private readonly IGeminiFormExtractor _formExtractor;
     private readonly ILogger<TelegramListenerService> _logger;
 
-    private readonly SemaphoreSlim _switchLock = new(1, 1);
-    private readonly ConcurrentDictionary<(long ChatId, long UserId), PendingEditSession> _editSessions = new();
-    private readonly ConcurrentDictionary<(long ChatId, int PromptMsgId), PendingEditSession> _promptSessions = new();
+    private readonly Dictionary<string, ChannelRuntime> _channels;
+    private readonly ConcurrentDictionary<(string Channel, long ChatId, long UserId), PendingEditSession> _editSessions = new();
+    private readonly ConcurrentDictionary<(string Channel, long ChatId, int PromptMsgId), PendingEditSession> _promptSessions = new();
 
     private CancellationToken _hostStoppingToken;
-    private CancellationTokenSource? _pollingCts;
-    private ITelegramBotClient? _botClient;
-
-    private bool _isActive;
-    private string _mode = "inactive";
-    private string? _webhookUrl;
-    private long? _botId;
-    private string? _botUsername;
-    private string? _botFirstName;
-    private string? _lastError;
 
     public TelegramListenerService(
         ServerBotOptions options,
@@ -102,26 +134,89 @@ public sealed class TelegramListenerService : BackgroundService
         _database = database;
         _formExtractor = formExtractor;
         _logger = logger;
+
+        _channels = new Dictionary<string, ChannelRuntime>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ch in TelegramChannels.All)
+        {
+            var runtime = new ChannelRuntime(ch);
+            var chOptions = _options.GetChannelOptions(ch);
+            runtime.WebhookUrl = ServerBotOptions.ResolveWebhookEndpointUrl(ch, chOptions.WebhookUrl);
+            runtime.WebhookSecret = string.IsNullOrWhiteSpace(chOptions.WebhookSecret) ? null : chOptions.WebhookSecret;
+            _channels[ch] = runtime;
+        }
     }
 
-    public BotStatus GetStatus() => new(_isActive, _mode, _webhookUrl, _botId, _botUsername, _botFirstName, _lastError);
+    public IReadOnlyDictionary<string, BotStatus> GetAllStatuses()
+    {
+        var result = new Dictionary<string, BotStatus>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ch in TelegramChannels.All)
+        {
+            result[ch] = _channels[ch].ToStatus();
+        }
+        return result;
+    }
+
+    public BotStatus GetStatus(string channel = TelegramChannels.Ipaja)
+    {
+        var normalized = NormalizeChannelOrThrow(channel);
+        return _channels[normalized].ToStatus();
+    }
+
+    public string? GetActiveWebhookSecret(string channel)
+    {
+        if (!TelegramChannels.TryNormalize(channel, out var normalized))
+        {
+            return null;
+        }
+
+        var runtime = _channels[normalized];
+        if (runtime.WebhookSecret is not null)
+        {
+            return string.IsNullOrWhiteSpace(runtime.WebhookSecret) ? null : runtime.WebhookSecret;
+        }
+
+        var fallback = _options.GetChannelOptions(normalized).WebhookSecret;
+        return string.IsNullOrWhiteSpace(fallback) ? null : fallback;
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _hostStoppingToken = stoppingToken;
 
-        var initialToken = await ResolveInitialTokenAsync(stoppingToken);
-        if (IsPlaceholderOrEmpty(initialToken))
+        foreach (var channel in TelegramChannels.All)
         {
-            _logger.LogWarning(
-                "No Telegram bot token configured yet. Set TELEGRAM_BOT_TOKEN in .env or call POST /bot/token.");
-        }
-        else
-        {
-            var result = await ConfigureBotAsync(initialToken!, persistToDb: false, stoppingToken);
+            var runtime = _channels[channel];
+            var (initialToken, initialWebhookUrl, initialWebhookSecret) = await ResolveChannelSettingsAsync(channel, stoppingToken);
+
+            runtime.WebhookUrl = ServerBotOptions.ResolveWebhookEndpointUrl(channel, initialWebhookUrl);
+            runtime.WebhookSecret = string.IsNullOrWhiteSpace(initialWebhookSecret) ? null : initialWebhookSecret;
+
+            if (IsPlaceholderOrEmpty(initialToken))
+            {
+                _logger.LogWarning(
+                    "No Telegram bot token configured yet for channel '{Channel}'. Set TELEGRAM_{Upper}_BOT_TOKEN in .env or call POST /bot/{Channel}/token.",
+                    channel,
+                    channel.ToUpperInvariant(),
+                    channel);
+                continue;
+            }
+
+            var result = await ConfigureChannelInternalAsync(
+                channel,
+                token: initialToken!,
+                rawWebhookUrl: initialWebhookUrl,
+                webhookSecret: initialWebhookSecret,
+                persistToken: false,
+                persistWebhookUrl: false,
+                persistWebhookSecret: false,
+                stoppingToken);
+
             if (!result.Success)
             {
-                _logger.LogError("Initial Telegram bot startup failed: {Error}", result.Error);
+                _logger.LogError(
+                    "Initial Telegram bot startup failed for channel '{Channel}': {Error}",
+                    channel,
+                    result.Error);
             }
         }
 
@@ -132,68 +227,241 @@ public sealed class TelegramListenerService : BackgroundService
         catch (OperationCanceledException)
         {
             _logger.LogInformation("TelegramListenerService stopping.");
-            _pollingCts?.Cancel();
-            _pollingCts?.Dispose();
+            foreach (var runtime in _channels.Values)
+            {
+                runtime.PollingCts?.Cancel();
+                runtime.PollingCts?.Dispose();
+            }
         }
     }
 
-    public Task<BotTokenUpdateResult> SetBotTokenAsync(string newToken, CancellationToken cancellationToken = default)
+    public async Task<BotTokenUpdateResult> SetBotTokenAsync(
+        string channel,
+        string newToken,
+        string? webhookUrl = null,
+        string? webhookSecret = null,
+        CancellationToken cancellationToken = default)
     {
+        if (!TelegramChannels.TryNormalize(channel, out var normalized))
+        {
+            return new BotTokenUpdateResult(false, channel, Error: $"Invalid channel '{channel}'. Valid channels are: {string.Join(", ", TelegramChannels.All)}.");
+        }
+
         if (IsPlaceholderOrEmpty(newToken))
         {
-            return Task.FromResult(new BotTokenUpdateResult(false, Error: "Bot token cannot be empty."));
+            return new BotTokenUpdateResult(false, normalized, Error: "Bot token cannot be empty.");
         }
 
-        return ConfigureBotAsync(newToken.Trim(), persistToDb: true, cancellationToken);
+        var (_, existingWebhookUrl, existingWebhookSecret) = await ResolveChannelSettingsAsync(normalized, cancellationToken);
+        var effectiveWebhookUrl = webhookUrl is not null ? webhookUrl : existingWebhookUrl;
+        var effectiveWebhookSecret = webhookSecret is not null ? webhookSecret : existingWebhookSecret;
+
+        return await ConfigureChannelInternalAsync(
+            normalized,
+            token: newToken.Trim(),
+            rawWebhookUrl: effectiveWebhookUrl,
+            webhookSecret: effectiveWebhookSecret,
+            persistToken: true,
+            persistWebhookUrl: webhookUrl is not null,
+            persistWebhookSecret: webhookSecret is not null,
+            cancellationToken);
     }
 
-    public Task ProcessUpdateAsync(Update update, CancellationToken cancellationToken = default)
+    public async Task<BotTokenUpdateResult> SetWebhookConfigAsync(
+        string channel,
+        string? webhookUrl,
+        string? webhookSecret = null,
+        bool updateWebhookSecret = false,
+        CancellationToken cancellationToken = default)
     {
-        return HandleUpdateCoreAsync(update, cancellationToken);
+        if (!TelegramChannels.TryNormalize(channel, out var normalized))
+        {
+            return new BotTokenUpdateResult(false, channel, Error: $"Invalid channel '{channel}'. Valid channels are: {string.Join(", ", TelegramChannels.All)}.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(webhookUrl) &&
+            ServerBotOptions.ResolveWebhookEndpointUrl(normalized, webhookUrl) is null)
+        {
+            return new BotTokenUpdateResult(false, normalized, Error: $"Invalid webhookUrl '{webhookUrl}'. Provide a valid absolute HTTP(S) URL or leave empty to use long polling.");
+        }
+
+        var (existingToken, _, existingWebhookSecret) = await ResolveChannelSettingsAsync(normalized, cancellationToken);
+        var effectiveWebhookUrl = string.IsNullOrWhiteSpace(webhookUrl) ? string.Empty : webhookUrl.Trim();
+        var effectiveWebhookSecret = updateWebhookSecret
+            ? (webhookSecret?.Trim() ?? string.Empty)
+            : (existingWebhookSecret ?? string.Empty);
+
+        // If no bot token is configured yet for this channel, persist webhook settings now so they apply once the token is set.
+        if (IsPlaceholderOrEmpty(existingToken))
+        {
+            var runtime = _channels[normalized];
+            await runtime.SwitchLock.WaitAsync(cancellationToken);
+            try
+            {
+                await _database.SetSettingAsync(GetWebhookUrlSettingKey(normalized), effectiveWebhookUrl, cancellationToken);
+                if (updateWebhookSecret)
+                {
+                    await _database.SetSettingAsync(GetWebhookSecretSettingKey(normalized), effectiveWebhookSecret, cancellationToken);
+                }
+
+                var resolvedUrl = ServerBotOptions.ResolveWebhookEndpointUrl(normalized, effectiveWebhookUrl);
+                runtime.WebhookUrl = resolvedUrl;
+                runtime.WebhookSecret = string.IsNullOrWhiteSpace(effectiveWebhookSecret) ? null : effectiveWebhookSecret;
+
+                return new BotTokenUpdateResult(
+                    Success: true,
+                    Channel: normalized,
+                    Mode: "inactive",
+                    WebhookUrl: resolvedUrl,
+                    HasWebhookSecret: !string.IsNullOrWhiteSpace(runtime.WebhookSecret));
+            }
+            finally
+            {
+                runtime.SwitchLock.Release();
+            }
+        }
+
+        return await ConfigureChannelInternalAsync(
+            normalized,
+            token: existingToken!.Trim(),
+            rawWebhookUrl: effectiveWebhookUrl,
+            webhookSecret: effectiveWebhookSecret,
+            persistToken: false,
+            persistWebhookUrl: true,
+            persistWebhookSecret: updateWebhookSecret,
+            cancellationToken);
     }
 
-    private async Task<string?> ResolveInitialTokenAsync(CancellationToken cancellationToken)
+    public async Task<BotTokenUpdateResult> ConfigureChannelAsync(
+        string channel,
+        string? token,
+        string? webhookUrl,
+        bool updateWebhookUrl,
+        string? webhookSecret,
+        bool updateWebhookSecret,
+        CancellationToken cancellationToken = default)
     {
+        if (!TelegramChannels.TryNormalize(channel, out var normalized))
+        {
+            return new BotTokenUpdateResult(false, channel, Error: $"Invalid channel '{channel}'. Valid channels are: {string.Join(", ", TelegramChannels.All)}.");
+        }
+
+        if (updateWebhookUrl &&
+            !string.IsNullOrWhiteSpace(webhookUrl) &&
+            ServerBotOptions.ResolveWebhookEndpointUrl(normalized, webhookUrl) is null)
+        {
+            return new BotTokenUpdateResult(false, normalized, Error: $"Invalid webhookUrl '{webhookUrl}'. Provide a valid absolute HTTP(S) URL or leave empty to use long polling.");
+        }
+
+        var (existingToken, existingWebhookUrl, existingWebhookSecret) = await ResolveChannelSettingsAsync(normalized, cancellationToken);
+
+        var hasNewToken = !string.IsNullOrWhiteSpace(token);
+        var effectiveToken = hasNewToken ? token!.Trim() : existingToken;
+        var effectiveWebhookUrl = updateWebhookUrl ? (webhookUrl?.Trim() ?? string.Empty) : existingWebhookUrl;
+        var effectiveWebhookSecret = updateWebhookSecret ? (webhookSecret?.Trim() ?? string.Empty) : existingWebhookSecret;
+
+        if (IsPlaceholderOrEmpty(effectiveToken))
+        {
+            if (hasNewToken)
+            {
+                return new BotTokenUpdateResult(false, normalized, Error: "Bot token cannot be empty or a placeholder.");
+            }
+
+            if (updateWebhookUrl || updateWebhookSecret)
+            {
+                return await SetWebhookConfigAsync(
+                    normalized,
+                    updateWebhookUrl ? effectiveWebhookUrl : existingWebhookUrl,
+                    effectiveWebhookSecret,
+                    updateWebhookSecret,
+                    cancellationToken);
+            }
+
+            return new BotTokenUpdateResult(false, normalized, Error: $"No bot token configured for channel '{normalized}'. Provide 'token' first.");
+        }
+
+        return await ConfigureChannelInternalAsync(
+            normalized,
+            token: effectiveToken!,
+            rawWebhookUrl: effectiveWebhookUrl,
+            webhookSecret: effectiveWebhookSecret,
+            persistToken: hasNewToken,
+            persistWebhookUrl: updateWebhookUrl,
+            persistWebhookSecret: updateWebhookSecret,
+            cancellationToken);
+    }
+
+    public Task ProcessUpdateAsync(string channel, Update update, CancellationToken cancellationToken = default)
+    {
+        var normalized = NormalizeChannelOrThrow(channel);
+        return HandleUpdateCoreAsync(normalized, update, cancellationToken);
+    }
+
+    private async Task<(string? Token, string? WebhookUrl, string? WebhookSecret)> ResolveChannelSettingsAsync(
+        string channel,
+        CancellationToken cancellationToken)
+    {
+        var chOptions = _options.GetChannelOptions(channel);
+
+        string? dbToken = null;
+        string? dbWebhookUrl = null;
+        string? dbWebhookSecret = null;
+
         try
         {
-            var dbToken = await _database.GetSettingAsync(BotTokenSettingKey, cancellationToken);
-            if (!IsPlaceholderOrEmpty(dbToken))
+            dbToken = await _database.GetSettingAsync(GetTokenSettingKey(channel), cancellationToken);
+            if (IsPlaceholderOrEmpty(dbToken) && channel.Equals(TelegramChannels.Ipaja, StringComparison.OrdinalIgnoreCase))
             {
-                _logger.LogInformation("Loaded Telegram bot token from PostgreSQL (serverbot_settings).");
-                return dbToken;
+                dbToken = await _database.GetSettingAsync(LegacyBotTokenSettingKey, cancellationToken);
             }
+
+            dbWebhookUrl = await _database.GetSettingAsync(GetWebhookUrlSettingKey(channel), cancellationToken);
+            dbWebhookSecret = await _database.GetSettingAsync(GetWebhookSecretSettingKey(channel), cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "Could not read Telegram bot token from PostgreSQL; falling back to .env.");
+            _logger.LogWarning(ex, "Could not read Telegram settings for channel '{Channel}' from PostgreSQL; falling back to .env.", channel);
         }
 
-        return _options.TelegramBotToken;
+        var token = !IsPlaceholderOrEmpty(dbToken) ? dbToken : chOptions.BotToken;
+        // If a DB row exists (even empty string ""), it overrides env so users can explicitly switch to polling via API.
+        var webhookUrl = dbWebhookUrl is not null ? dbWebhookUrl : chOptions.WebhookUrl;
+        var webhookSecret = dbWebhookSecret is not null ? dbWebhookSecret : chOptions.WebhookSecret;
+
+        return (token, webhookUrl, webhookSecret);
     }
 
-    private async Task<ITelegramBotClient?> EnsureBotClientAsync(CancellationToken cancellationToken)
+    private async Task<ITelegramBotClient?> EnsureBotClientAsync(string channel, CancellationToken cancellationToken)
     {
-        if (_botClient is not null)
+        var runtime = _channels[channel];
+        if (runtime.BotClient is not null)
         {
-            return _botClient;
+            return runtime.BotClient;
         }
 
-        var token = await ResolveInitialTokenAsync(cancellationToken);
+        var (token, _, _) = await ResolveChannelSettingsAsync(channel, cancellationToken);
         if (IsPlaceholderOrEmpty(token))
         {
             return null;
         }
 
-        _botClient = new TelegramBotClient(token!.Trim());
-        return _botClient;
+        runtime.BotClient = new TelegramBotClient(token!.Trim());
+        runtime.ActiveToken = token.Trim();
+        return runtime.BotClient;
     }
 
-    private async Task<BotTokenUpdateResult> ConfigureBotAsync(
+    private async Task<BotTokenUpdateResult> ConfigureChannelInternalAsync(
+        string channel,
         string token,
-        bool persistToDb,
+        string? rawWebhookUrl,
+        string? webhookSecret,
+        bool persistToken,
+        bool persistWebhookUrl,
+        bool persistWebhookSecret,
         CancellationToken cancellationToken)
     {
-        await _switchLock.WaitAsync(cancellationToken);
+        var runtime = _channels[channel];
+        await runtime.SwitchLock.WaitAsync(cancellationToken);
         try
         {
             var botClient = new TelegramBotClient(token);
@@ -204,75 +472,103 @@ public sealed class TelegramListenerService : BackgroundService
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _lastError = $"Telegram rejected token: {ex.Message}";
-                return new BotTokenUpdateResult(false, Error: _lastError);
+                runtime.LastError = $"Telegram rejected token: {ex.Message}";
+                return new BotTokenUpdateResult(false, channel, Error: runtime.LastError);
             }
 
-            // Stop any active long-polling loop before switching modes or tokens.
-            if (_pollingCts is not null)
+            // Stop any active long-polling loop for this channel before switching modes or tokens.
+            if (runtime.PollingCts is not null)
             {
                 try
                 {
-                    await _pollingCts.CancelAsync();
+                    await runtime.PollingCts.CancelAsync();
                 }
                 finally
                 {
-                    _pollingCts.Dispose();
-                    _pollingCts = null;
+                    runtime.PollingCts.Dispose();
+                    runtime.PollingCts = null;
                 }
             }
 
-            var webhookUrl = _options.ResolveWebhookEndpointUrl();
-            if (!string.IsNullOrWhiteSpace(webhookUrl))
+            var resolvedWebhookUrl = ServerBotOptions.ResolveWebhookEndpointUrl(channel, rawWebhookUrl);
+            var normalizedSecret = string.IsNullOrWhiteSpace(webhookSecret) ? null : webhookSecret.Trim();
+
+            if (!string.IsNullOrWhiteSpace(resolvedWebhookUrl))
             {
                 try
                 {
-                    var webhookSecret = string.IsNullOrWhiteSpace(_options.TelegramWebhookSecret)
-                        ? null
-                        : _options.TelegramWebhookSecret;
-
                     await botClient.SetWebhook(
-                        url: webhookUrl,
+                        url: resolvedWebhookUrl,
                         allowedUpdates: AllowedUpdateTypes,
-                        secretToken: webhookSecret,
+                        secretToken: normalizedSecret,
                         cancellationToken: cancellationToken);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    _lastError = $"Failed to set Telegram webhook to '{webhookUrl}': {ex.Message}";
-                    return new BotTokenUpdateResult(false, Error: _lastError);
+                    runtime.LastError = $"Failed to set Telegram webhook to '{resolvedWebhookUrl}': {ex.Message}";
+                    return new BotTokenUpdateResult(false, channel, Error: runtime.LastError);
                 }
 
-                if (persistToDb)
-                {
-                    await _database.SetSettingAsync(BotTokenSettingKey, token, cancellationToken);
-                }
+                await PersistSettingsIfRequestedAsync(
+                    channel,
+                    token,
+                    rawWebhookUrl ?? string.Empty,
+                    normalizedSecret ?? string.Empty,
+                    persistToken,
+                    persistWebhookUrl,
+                    persistWebhookSecret,
+                    cancellationToken);
 
-                _botClient = botClient;
-                _isActive = true;
-                _mode = "webhook";
-                _webhookUrl = webhookUrl;
-                _botId = me.Id;
-                _botUsername = me.Username;
-                _botFirstName = me.FirstName;
-                _lastError = null;
+                runtime.BotClient = botClient;
+                runtime.ActiveToken = token;
+                runtime.IsActive = true;
+                runtime.Mode = "webhook";
+                runtime.WebhookUrl = resolvedWebhookUrl;
+                runtime.WebhookSecret = normalizedSecret;
+                runtime.BotId = me.Id;
+                runtime.BotUsername = me.Username;
+                runtime.BotFirstName = me.FirstName;
+                runtime.LastError = null;
 
                 _logger.LogInformation(
-                    "Telegram bot @{Username} (Id: {BotId}) configured in webhook mode -> {WebhookUrl}.",
+                    "Telegram channel '{Channel}' bot @{Username} (Id: {BotId}) configured in webhook mode -> {WebhookUrl}.",
+                    channel,
                     me.Username,
                     me.Id,
-                    webhookUrl);
+                    resolvedWebhookUrl);
 
-                return new BotTokenUpdateResult(true, "webhook", webhookUrl, me.Id, me.Username, me.FirstName);
+                return new BotTokenUpdateResult(
+                    true,
+                    channel,
+                    "webhook",
+                    resolvedWebhookUrl,
+                    !string.IsNullOrWhiteSpace(normalizedSecret),
+                    me.Id,
+                    me.Username,
+                    me.FirstName);
             }
 
-            // Fallback: long polling when TELEGRAM_WEBHOOK_URL is not configured.
-            if (persistToDb)
+            // Fallback: long polling when webhook URL is not configured for this channel.
+            try
             {
-                await _database.SetSettingAsync(BotTokenSettingKey, token, cancellationToken);
+                await botClient.DeleteWebhook(cancellationToken: cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "Could not delete existing webhook for channel '{Channel}' before starting polling.", channel);
             }
 
-            _pollingCts = _hostStoppingToken.CanBeCanceled
+            await PersistSettingsIfRequestedAsync(
+                channel,
+                token,
+                string.Empty,
+                normalizedSecret ?? string.Empty,
+                persistToken,
+                persistWebhookUrl,
+                persistWebhookSecret,
+                cancellationToken);
+
+            runtime.PollingCts = _hostStoppingToken.CanBeCanceled
                 ? CancellationTokenSource.CreateLinkedTokenSource(_hostStoppingToken)
                 : new CancellationTokenSource();
 
@@ -282,31 +578,80 @@ public sealed class TelegramListenerService : BackgroundService
             };
 
             botClient.StartReceiving(
-                updateHandler: (_, update, ct) => HandleUpdateCoreAsync(update, ct),
-                errorHandler: HandleErrorAsync,
+                updateHandler: (_, update, ct) => HandleUpdateCoreAsync(channel, update, ct),
+                errorHandler: (client, ex, source, ct) => HandleErrorAsync(channel, client, ex, source, ct),
                 receiverOptions: receiverOptions,
-                cancellationToken: _pollingCts.Token);
+                cancellationToken: runtime.PollingCts.Token);
 
-            _botClient = botClient;
-            _isActive = true;
-            _mode = "polling";
-            _webhookUrl = null;
-            _botId = me.Id;
-            _botUsername = me.Username;
-            _botFirstName = me.FirstName;
-            _lastError = null;
+            runtime.BotClient = botClient;
+            runtime.ActiveToken = token;
+            runtime.IsActive = true;
+            runtime.Mode = "polling";
+            runtime.WebhookUrl = null;
+            runtime.WebhookSecret = normalizedSecret;
+            runtime.BotId = me.Id;
+            runtime.BotUsername = me.Username;
+            runtime.BotFirstName = me.FirstName;
+            runtime.LastError = null;
 
             _logger.LogInformation(
-                "Telegram bot @{Username} (Id: {BotId}) connected in long-polling mode.",
+                "Telegram channel '{Channel}' bot @{Username} (Id: {BotId}) connected in long-polling mode.",
+                channel,
                 me.Username,
                 me.Id);
 
-            return new BotTokenUpdateResult(true, "polling", null, me.Id, me.Username, me.FirstName);
+            return new BotTokenUpdateResult(
+                true,
+                channel,
+                "polling",
+                null,
+                !string.IsNullOrWhiteSpace(normalizedSecret),
+                me.Id,
+                me.Username,
+                me.FirstName);
         }
         finally
         {
-            _switchLock.Release();
+            runtime.SwitchLock.Release();
         }
+    }
+
+    private async Task PersistSettingsIfRequestedAsync(
+        string channel,
+        string token,
+        string webhookUrl,
+        string webhookSecret,
+        bool persistToken,
+        bool persistWebhookUrl,
+        bool persistWebhookSecret,
+        CancellationToken cancellationToken)
+    {
+        if (persistToken)
+        {
+            await _database.SetSettingAsync(GetTokenSettingKey(channel), token, cancellationToken);
+        }
+
+        if (persistWebhookUrl)
+        {
+            await _database.SetSettingAsync(GetWebhookUrlSettingKey(channel), webhookUrl, cancellationToken);
+        }
+
+        if (persistWebhookSecret)
+        {
+            await _database.SetSettingAsync(GetWebhookSecretSettingKey(channel), webhookSecret, cancellationToken);
+        }
+    }
+
+    private static string NormalizeChannelOrThrow(string channel)
+    {
+        if (TelegramChannels.TryNormalize(channel, out var normalized))
+        {
+            return normalized;
+        }
+
+        throw new ArgumentException(
+            $"Invalid channel '{channel}'. Valid values are: {string.Join(", ", TelegramChannels.All)}.",
+            nameof(channel));
     }
 
     private static bool IsPlaceholderOrEmpty(string? token)
@@ -315,11 +660,11 @@ public sealed class TelegramListenerService : BackgroundService
                token.Trim().StartsWith("your_", StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task HandleUpdateCoreAsync(Update update, CancellationToken cancellationToken)
+    private async Task HandleUpdateCoreAsync(string channel, Update update, CancellationToken cancellationToken)
     {
         if (update.CallbackQuery is not null)
         {
-            await HandleCallbackQueryAsync(update.CallbackQuery, cancellationToken);
+            await HandleCallbackQueryAsync(channel, update.CallbackQuery, cancellationToken);
             return;
         }
 
@@ -335,7 +680,8 @@ public sealed class TelegramListenerService : BackgroundService
         if (imageRef is null && string.IsNullOrWhiteSpace(text))
         {
             _logger.LogDebug(
-                "Ignoring non-text/non-image Telegram message {MessageId} in chat {ChatId}.",
+                "[{Channel}] Ignoring non-text/non-image Telegram message {MessageId} in chat {ChatId}.",
+                channel,
                 message.MessageId,
                 message.Chat.Id);
             return;
@@ -344,17 +690,17 @@ public sealed class TelegramListenerService : BackgroundService
         // If this is a text message (not an image upload), check if it belongs to an active form edit/correction/confirmation flow.
         if (imageRef is null && !string.IsNullOrWhiteSpace(message.Text))
         {
-            var handledAsFormInteraction = await TryHandleFormTextInteractionAsync(message, cancellationToken);
+            var handledAsFormInteraction = await TryHandleFormTextInteractionAsync(channel, message, cancellationToken);
             if (handledAsFormInteraction)
             {
                 return;
             }
         }
 
-        var messageId = $"tg:{message.Chat.Id}:{message.MessageId}";
+        var messageId = $"tg:{channel}:{message.Chat.Id}:{message.MessageId}";
         if (await _store.ExistsAsync(messageId, cancellationToken))
         {
-            _logger.LogDebug("Message {MessageId} is already in PostgreSQL store; skipping duplicate update.", messageId);
+            _logger.LogDebug("[{Channel}] Message {MessageId} is already in PostgreSQL store; skipping duplicate update.", channel, messageId);
             return;
         }
 
@@ -362,7 +708,7 @@ public sealed class TelegramListenerService : BackgroundService
 
         if (imageRef is not null)
         {
-            await HandleFormImageUploadAsync(update.Id, message, messageId, senderName, imageRef.Value, cancellationToken);
+            await HandleFormImageUploadAsync(channel, update.Id, message, messageId, senderName, imageRef.Value, cancellationToken);
             return;
         }
 
@@ -370,6 +716,7 @@ public sealed class TelegramListenerService : BackgroundService
         var queuedTextMessage = new QueuedMessage
         {
             Id = messageId,
+            Channel = channel,
             MessageType = "text",
             TelegramUpdateId = update.Id,
             TelegramMessageId = message.MessageId,
@@ -386,17 +733,19 @@ public sealed class TelegramListenerService : BackgroundService
         var added = await _store.EnqueueAsync(queuedTextMessage, cancellationToken);
         if (!added)
         {
-            _logger.LogDebug("Message {MessageId} is already in PostgreSQL store; skipping duplicate enqueue.", queuedTextMessage.Id);
+            _logger.LogDebug("[{Channel}] Message {MessageId} is already in PostgreSQL store; skipping duplicate enqueue.", channel, queuedTextMessage.Id);
             return;
         }
 
         _logger.LogInformation(
-            "Saved text message {MessageId} from chat {ChatId} into PostgreSQL as Unread.",
+            "[{Channel}] Saved text message {MessageId} from chat {ChatId} into PostgreSQL as Unread.",
+            channel,
             queuedTextMessage.Id,
             queuedTextMessage.ChatId);
     }
 
     private async Task HandleFormImageUploadAsync(
+        string channel,
         int telegramUpdateId,
         Message message,
         string messageId,
@@ -404,8 +753,8 @@ public sealed class TelegramListenerService : BackgroundService
         (string FileId, string? FileName, string? MimeType) imageRef,
         CancellationToken cancellationToken)
     {
-        var botClient = await EnsureBotClientAsync(cancellationToken)
-            ?? throw new InvalidOperationException("Cannot download Telegram image because Telegram bot token is not configured.");
+        var botClient = await EnsureBotClientAsync(channel, cancellationToken)
+            ?? throw new InvalidOperationException($"Cannot download Telegram image because Telegram bot token is not configured for channel '{channel}'.");
 
         Message? statusReply = null;
         try
@@ -419,11 +768,12 @@ public sealed class TelegramListenerService : BackgroundService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "Could not send initial extraction status reply in chat {ChatId}.", message.Chat.Id);
+            _logger.LogWarning(ex, "[{Channel}] Could not send initial extraction status reply in chat {ChatId}.", channel, message.Chat.Id);
         }
 
         _logger.LogInformation(
-            "Downloading uploaded image (fileId={FileId}) for Telegram message {MessageId} in chat {ChatId}...",
+            "[{Channel}] Downloading uploaded image (fileId={FileId}) for Telegram message {MessageId} in chat {ChatId}...",
+            channel,
             imageRef.FileId,
             messageId,
             message.Chat.Id);
@@ -451,7 +801,8 @@ public sealed class TelegramListenerService : BackgroundService
         try
         {
             _logger.LogInformation(
-                "Extracting form details and fields via Gemini ({Model}) for message {MessageId} ({SizeBytes} bytes)...",
+                "[{Channel}] Extracting form details and fields via Gemini ({Model}) for message {MessageId} ({SizeBytes} bytes)...",
+                channel,
                 _options.GeminiModel,
                 messageId,
                 imageBytes.Length);
@@ -459,7 +810,8 @@ public sealed class TelegramListenerService : BackgroundService
             extractedForm = await _formExtractor.ExtractFormAsync(imageBase64, mimeType, caption, cancellationToken);
 
             _logger.LogInformation(
-                "Extracted {FieldCount} form field(s) (title='{FormTitle}') for message {MessageId}.",
+                "[{Channel}] Extracted {FieldCount} form field(s) (title='{FormTitle}') for message {MessageId}.",
+                channel,
                 extractedForm.Fields.Count,
                 extractedForm.FormTitle ?? "n/a",
                 messageId);
@@ -467,7 +819,7 @@ public sealed class TelegramListenerService : BackgroundService
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             extractionError = ex.Message;
-            _logger.LogError(ex, "Gemini form extraction failed on upload for {MessageId}.", messageId);
+            _logger.LogError(ex, "[{Channel}] Gemini form extraction failed on upload for {MessageId}.", channel, messageId);
         }
 
         var resolvedText = extractedForm is not null
@@ -477,6 +829,7 @@ public sealed class TelegramListenerService : BackgroundService
         var queuedMessage = new QueuedMessage
         {
             Id = messageId,
+            Channel = channel,
             MessageType = "image_form",
             TelegramUpdateId = telegramUpdateId,
             TelegramMessageId = message.MessageId,
@@ -503,7 +856,7 @@ public sealed class TelegramListenerService : BackgroundService
         var added = await _store.EnqueueAsync(queuedMessage, cancellationToken);
         if (!added)
         {
-            _logger.LogDebug("Form message {MessageId} is already in PostgreSQL store; skipping duplicate.", queuedMessage.Id);
+            _logger.LogDebug("[{Channel}] Form message {MessageId} is already in PostgreSQL store; skipping duplicate.", channel, queuedMessage.Id);
             return;
         }
 
@@ -524,7 +877,7 @@ public sealed class TelegramListenerService : BackgroundService
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger.LogWarning(ex, "Could not edit status message {StatusMsgId}; sending new review message.", statusReply.MessageId);
+                _logger.LogWarning(ex, "[{Channel}] Could not edit status message {StatusMsgId}; sending new review message.", channel, statusReply.MessageId);
                 statusReply = null;
             }
         }
@@ -544,14 +897,15 @@ public sealed class TelegramListenerService : BackgroundService
         }
 
         _logger.LogInformation(
-            "Saved form image {MessageId} in PostgreSQL as AwaitingConfirmation (confirmationMsgId={ConfirmationMsgId}). Waiting for user confirmation before marking as Unread.",
+            "[{Channel}] Saved form image {MessageId} in PostgreSQL as AwaitingConfirmation (confirmationMsgId={ConfirmationMsgId}). Waiting for user confirmation before marking as Unread.",
+            channel,
             queuedMessage.Id,
             queuedMessage.ConfirmationMessageId);
     }
 
-    private async Task HandleCallbackQueryAsync(CallbackQuery callback, CancellationToken cancellationToken)
+    private async Task HandleCallbackQueryAsync(string channel, CallbackQuery callback, CancellationToken cancellationToken)
     {
-        var botClient = await EnsureBotClientAsync(cancellationToken);
+        var botClient = await EnsureBotClientAsync(channel, cancellationToken);
         if (botClient is null || string.IsNullOrWhiteSpace(callback.Data))
         {
             return;
@@ -604,7 +958,8 @@ public sealed class TelegramListenerService : BackgroundService
                 await RefreshReviewCardAsync(botClient, updated, includeKeyboard: false, cancellationToken);
 
                 _logger.LogInformation(
-                    "Form {MessageId} confirmed on Telegram by user {UserId} ({UserName}). Marked as Unread.",
+                    "[{Channel}] Form {MessageId} confirmed on Telegram by user {UserId} ({UserName}). Marked as Unread.",
+                    channel,
                     messageId,
                     userId,
                     confirmedBy);
@@ -619,7 +974,7 @@ public sealed class TelegramListenerService : BackgroundService
                 await SafeAnswerCallbackAsync(botClient, callback.Id, "Form cancelled.", cancellationToken);
                 await RefreshReviewCardAsync(botClient, cancelled, includeKeyboard: false, cancellationToken);
 
-                _logger.LogInformation("Form {MessageId} cancelled on Telegram by user {UserId}.", messageId, userId);
+                _logger.LogInformation("[{Channel}] Form {MessageId} cancelled on Telegram by user {UserId}.", channel, messageId, userId);
                 break;
             }
 
@@ -676,7 +1031,7 @@ public sealed class TelegramListenerService : BackgroundService
                     replyMarkup: new ForceReplyMarkup { Selective = true, InputFieldPlaceholder = $"New value for {targetField.Label}..." },
                     cancellationToken: cancellationToken);
 
-                RegisterEditSession(chatId.Value, userId, new PendingEditSession(
+                RegisterEditSession(channel, chatId.Value, userId, new PendingEditSession(
                     messageId,
                     PendingEditKind.SingleField,
                     fieldIndex,
@@ -705,7 +1060,7 @@ public sealed class TelegramListenerService : BackgroundService
                     replyMarkup: new ForceReplyMarkup { Selective = true, InputFieldPlaceholder = "New form title..." },
                     cancellationToken: cancellationToken);
 
-                RegisterEditSession(chatId.Value, userId, new PendingEditSession(
+                RegisterEditSession(channel, chatId.Value, userId, new PendingEditSession(
                     messageId,
                     PendingEditKind.FormTitle,
                     null,
@@ -725,12 +1080,12 @@ public sealed class TelegramListenerService : BackgroundService
 
                 var promptMsg = await botClient.SendMessage(
                     chatId: chatId.Value,
-                    text: "➕ Send the new field as <code>Field Name: Value</code>\nExample: <code>Occupation: Engineer</code>\n\n<i>Or send /cancel to abort:</i>",
+                    text: "➕ Send the new field as <code>Field Name: Value</code>\nExample: <code>PH Code: PH-1234</code> or <code>Occupation: Engineer</code>\n\n<i>Or send /cancel to abort:</i>",
                     parseMode: ParseMode.Html,
                     replyMarkup: new ForceReplyMarkup { Selective = true, InputFieldPlaceholder = "Field Name: Value" },
                     cancellationToken: cancellationToken);
 
-                RegisterEditSession(chatId.Value, userId, new PendingEditSession(
+                RegisterEditSession(channel, chatId.Value, userId, new PendingEditSession(
                     messageId,
                     PendingEditKind.AddField,
                     null,
@@ -755,7 +1110,7 @@ public sealed class TelegramListenerService : BackgroundService
                     replyMarkup: new ForceReplyMarkup { Selective = true, InputFieldPlaceholder = "Describe what to correct..." },
                     cancellationToken: cancellationToken);
 
-                RegisterEditSession(chatId.Value, userId, new PendingEditSession(
+                RegisterEditSession(channel, chatId.Value, userId, new PendingEditSession(
                     messageId,
                     PendingEditKind.FreeTextCorrection,
                     null,
@@ -795,7 +1150,7 @@ public sealed class TelegramListenerService : BackgroundService
         }
     }
 
-    private async Task<bool> TryHandleFormTextInteractionAsync(Message message, CancellationToken cancellationToken)
+    private async Task<bool> TryHandleFormTextInteractionAsync(string channel, Message message, CancellationToken cancellationToken)
     {
         var rawText = message.Text?.Trim();
         if (string.IsNullOrWhiteSpace(rawText))
@@ -809,32 +1164,32 @@ public sealed class TelegramListenerService : BackgroundService
         // 1. Check if replying to a specific prompt message or if the user has an active button-initiated edit session.
         PendingEditSession? session = null;
         if (message.ReplyToMessage is not null &&
-            _promptSessions.TryRemove((chatId, message.ReplyToMessage.MessageId), out var byPrompt))
+            _promptSessions.TryRemove((channel, chatId, message.ReplyToMessage.MessageId), out var byPrompt))
         {
             session = byPrompt;
             if (userId.HasValue)
             {
-                _editSessions.TryRemove((chatId, userId.Value), out _);
+                _editSessions.TryRemove((channel, chatId, userId.Value), out _);
             }
         }
         else if (userId.HasValue &&
-                 _editSessions.TryGetValue((chatId, userId.Value), out var byUser))
+                 _editSessions.TryGetValue((channel, chatId, userId.Value), out var byUser))
         {
             // Expire stale edit prompts older than 30 minutes
             if (DateTimeOffset.UtcNow - byUser.CreatedAtUtc > TimeSpan.FromMinutes(30))
             {
-                _editSessions.TryRemove((chatId, userId.Value), out _);
-                _promptSessions.TryRemove((chatId, byUser.PromptMessageId), out _);
+                _editSessions.TryRemove((channel, chatId, userId.Value), out _);
+                _promptSessions.TryRemove((channel, chatId, byUser.PromptMessageId), out _);
             }
             else
             {
                 session = byUser;
-                _editSessions.TryRemove((chatId, userId.Value), out _);
-                _promptSessions.TryRemove((chatId, byUser.PromptMessageId), out _);
+                _editSessions.TryRemove((channel, chatId, userId.Value), out _);
+                _promptSessions.TryRemove((channel, chatId, byUser.PromptMessageId), out _);
             }
         }
 
-        var botClient = await EnsureBotClientAsync(cancellationToken);
+        var botClient = await EnsureBotClientAsync(channel, cancellationToken);
 
         if (session is not null)
         {
@@ -858,7 +1213,7 @@ public sealed class TelegramListenerService : BackgroundService
                 return false;
             }
 
-            await ApplySessionEditAsync(botClient, message, targetRecord, session, rawText, cancellationToken);
+            await ApplySessionEditAsync(channel, botClient, message, targetRecord, session, rawText, cancellationToken);
             return true;
         }
 
@@ -869,7 +1224,7 @@ public sealed class TelegramListenerService : BackgroundService
 
         if (message.ReplyToMessage is not null)
         {
-            var candidate = await _store.GetByConfirmationMessageAsync(chatId, message.ReplyToMessage.MessageId, cancellationToken);
+            var candidate = await _store.GetByConfirmationMessageAsync(channel, chatId, message.ReplyToMessage.MessageId, cancellationToken);
             if (candidate is not null && candidate.MessageType == "image_form")
             {
                 activeForm = candidate;
@@ -879,7 +1234,7 @@ public sealed class TelegramListenerService : BackgroundService
 
         if (activeForm is null)
         {
-            activeForm = await _store.GetLatestAwaitingConfirmationForUserAsync(chatId, userId, cancellationToken);
+            activeForm = await _store.GetLatestAwaitingConfirmationForUserAsync(channel, chatId, userId, cancellationToken);
         }
 
         if (activeForm is not null)
@@ -940,7 +1295,7 @@ public sealed class TelegramListenerService : BackgroundService
                 0,
                 DateTimeOffset.UtcNow);
 
-            await ApplySessionEditAsync(botClient, message, activeForm, adHocSession, rawText, cancellationToken);
+            await ApplySessionEditAsync(channel, botClient, message, activeForm, adHocSession, rawText, cancellationToken);
             return true;
         }
 
@@ -948,6 +1303,7 @@ public sealed class TelegramListenerService : BackgroundService
     }
 
     private async Task ApplySessionEditAsync(
+        string channel,
         ITelegramBotClient? botClient,
         Message userMessage,
         QueuedMessage record,
@@ -979,14 +1335,19 @@ public sealed class TelegramListenerService : BackgroundService
 
             case PendingEditKind.AddField:
             {
-                var colonIndex = input.IndexOf(':');
-                if (colonIndex <= 0)
+                var sepIndex = input.IndexOf(':');
+                if (sepIndex <= 0)
+                {
+                    sepIndex = input.IndexOf('=');
+                }
+
+                if (sepIndex <= 0)
                 {
                     if (botClient is not null)
                     {
                         var retryPrompt = await botClient.SendMessage(
                             chatId: userMessage.Chat.Id,
-                            text: "⚠️ Please use the format <code>Field Name: Value</code> (for example, <code>Branch: Ikeja</code>), or send /cancel:",
+                            text: "⚠️ Please use the format <code>Field Name: Value</code> (for example, <code>PH Code: PH-1234</code> or <code>Branch: Ikeja</code>), or send /cancel:",
                             parseMode: ParseMode.Html,
                             replyParameters: new ReplyParameters { MessageId = userMessage.MessageId },
                             replyMarkup: new ForceReplyMarkup { Selective = true, InputFieldPlaceholder = "Field Name: Value" },
@@ -994,7 +1355,7 @@ public sealed class TelegramListenerService : BackgroundService
 
                         if (userMessage.From is not null)
                         {
-                            RegisterEditSession(userMessage.Chat.Id, userMessage.From.Id, session with
+                            RegisterEditSession(channel, userMessage.Chat.Id, userMessage.From.Id, session with
                             {
                                 PromptMessageId = retryPrompt.MessageId,
                                 CreatedAtUtc = DateTimeOffset.UtcNow
@@ -1004,22 +1365,9 @@ public sealed class TelegramListenerService : BackgroundService
                     return;
                 }
 
-                var label = ExtractedFormData.NormalizeLabel(input[..colonIndex]);
-                var val = input[(colonIndex + 1)..].Trim();
-                var existing = form.FieldItems.FirstOrDefault(f => f.Label.Equals(label, StringComparison.OrdinalIgnoreCase));
-                if (existing is not null)
-                {
-                    existing.Value = string.IsNullOrWhiteSpace(val) ? null : val;
-                }
-                else
-                {
-                    form.FieldItems.Add(new ExtractedFormField
-                    {
-                        Label = label,
-                        Value = string.IsNullOrWhiteSpace(val) ? null : val
-                    });
-                }
-                form.RebuildFieldsDictionary();
+                var label = ExtractedFormData.NormalizeLabel(input[..sepIndex]);
+                var val = input[(sepIndex + 1)..].Trim();
+                form.UpsertField(label, string.IsNullOrWhiteSpace(val) ? null : val);
                 break;
             }
 
@@ -1031,7 +1379,7 @@ public sealed class TelegramListenerService : BackgroundService
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    _logger.LogWarning(ex, "Gemini correction call failed for {MessageId}; attempting local Key:Value parse fallback.", record.Id);
+                    _logger.LogWarning(ex, "[{Channel}] Gemini correction call failed for {MessageId}; attempting local Key:Value parse fallback.", channel, record.Id);
                     if (!TryApplyLocalKeyValueCorrections(form, input))
                     {
                         if (botClient is not null)
@@ -1061,8 +1409,6 @@ public sealed class TelegramListenerService : BackgroundService
 
         if (botClient is not null)
         {
-            // Send a fresh message with the full corrected Form Field: Form Value details
-            // so the user sees the updated form right below their edit and must explicitly confirm it.
             await SendUpdatedConfirmationCardAsync(botClient, record, userMessage.MessageId, cancellationToken);
         }
     }
@@ -1073,14 +1419,18 @@ public sealed class TelegramListenerService : BackgroundService
         var lines = input.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         foreach (var line in lines)
         {
-            var colon = line.IndexOf(':');
-            if (colon <= 0)
+            var sepIndex = line.IndexOf(':');
+            if (sepIndex <= 0)
+            {
+                sepIndex = line.IndexOf('=');
+            }
+            if (sepIndex <= 0)
             {
                 continue;
             }
 
-            var keyPart = line[..colon].Trim();
-            var valPart = line[(colon + 1)..].Trim();
+            var keyPart = line[..sepIndex].Trim();
+            var valPart = line[(sepIndex + 1)..].Trim();
             var cleanVal = valPart == "-" || string.IsNullOrWhiteSpace(valPart) ? null : valPart;
 
             if (int.TryParse(keyPart.TrimStart('#'), out var oneBasedIdx) &&
@@ -1092,15 +1442,7 @@ public sealed class TelegramListenerService : BackgroundService
                 continue;
             }
 
-            var match = form.FieldItems.FirstOrDefault(f => f.Label.Equals(keyPart, StringComparison.OrdinalIgnoreCase));
-            if (match is not null)
-            {
-                match.Value = cleanVal;
-            }
-            else
-            {
-                form.FieldItems.Add(new ExtractedFormField { Label = keyPart, Value = cleanVal });
-            }
+            form.UpsertField(keyPart, cleanVal);
             anyApplied = true;
         }
 
@@ -1117,7 +1459,6 @@ public sealed class TelegramListenerService : BackgroundService
         int replyToMessageId,
         CancellationToken cancellationToken)
     {
-        // Remove inline buttons from the superseded card above so only the latest corrected card has active buttons.
         if (record.ConfirmationMessageId.HasValue)
         {
             try
@@ -1183,17 +1524,17 @@ public sealed class TelegramListenerService : BackgroundService
         }
     }
 
-    private void RegisterEditSession(long chatId, long userId, PendingEditSession session)
+    private void RegisterEditSession(string channel, long chatId, long userId, PendingEditSession session)
     {
-        if (_editSessions.TryRemove((chatId, userId), out var previous))
+        if (_editSessions.TryRemove((channel, chatId, userId), out var previous))
         {
-            _promptSessions.TryRemove((chatId, previous.PromptMessageId), out _);
+            _promptSessions.TryRemove((channel, chatId, previous.PromptMessageId), out _);
         }
 
-        _editSessions[(chatId, userId)] = session;
+        _editSessions[(channel, chatId, userId)] = session;
         if (session.PromptMessageId > 0)
         {
-            _promptSessions[(chatId, session.PromptMessageId)] = session;
+            _promptSessions[(channel, chatId, session.PromptMessageId)] = session;
         }
     }
 
@@ -1328,10 +1669,10 @@ public sealed class TelegramListenerService : BackgroundService
         };
     }
 
-    private Task HandleErrorAsync(ITelegramBotClient botClient, Exception exception, HandleErrorSource source, CancellationToken cancellationToken)
+    private Task HandleErrorAsync(string channel, ITelegramBotClient botClient, Exception exception, HandleErrorSource source, CancellationToken cancellationToken)
     {
-        _lastError = exception.Message;
-        _logger.LogError(exception, "Telegram polling error from {Source}.", source);
+        _channels[channel].LastError = exception.Message;
+        _logger.LogError(exception, "[{Channel}] Telegram polling error from {Source}.", channel, source);
         return Task.CompletedTask;
     }
 }

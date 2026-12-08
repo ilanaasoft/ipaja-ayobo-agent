@@ -30,11 +30,32 @@ public sealed class HealthController : ControllerBase
     }
 
     [HttpGet]
-    public async Task<IActionResult> GetHealth(CancellationToken ct)
+    public async Task<IActionResult> GetHealth([FromQuery] string? channel, CancellationToken ct)
     {
+        string? normalizedChannel = null;
+        if (!string.IsNullOrWhiteSpace(channel))
+        {
+            if (!TelegramChannels.TryNormalize(channel, out var parsed))
+            {
+                return BadRequest(new
+                {
+                    error = $"Invalid channel '{channel}'. Valid values are: {string.Join(", ", TelegramChannels.All)}."
+                });
+            }
+
+            normalizedChannel = parsed;
+        }
+
         var dbHealth = await _database.CheckHealthAsync(ct);
-        var stats = dbHealth.Connected ? await _store.GetStatsAsync(ct) : new QueueStats(0, 0, 0, 0);
-        var botStatus = _telegram.GetStatus();
+        var stats = dbHealth.Connected
+            ? await _store.GetStatsAsync(normalizedChannel, ct)
+            : new QueueStats(0, 0, 0, 0);
+
+        var statsByChannel = dbHealth.Connected
+            ? await _store.GetStatsByChannelAsync(ct)
+            : TelegramChannels.All.ToDictionary(c => c, _ => new QueueStats(0, 0, 0, 0), StringComparer.OrdinalIgnoreCase);
+
+        var botStatuses = _telegram.GetAllStatuses();
         var healthy = dbHealth.Connected;
 
         return Ok(new
@@ -48,16 +69,18 @@ public sealed class HealthController : ControllerBase
                 name = dbHealth.Database,
                 error = dbHealth.Error
             },
-            telegram = botStatus,
+            telegram = normalizedChannel is not null ? (object)botStatuses[normalizedChannel] : botStatuses,
             gemini = new
             {
                 configured = _formExtractor.IsConfigured,
                 model = _options.GeminiModel
             },
+            channelFilter = normalizedChannel,
             awaitingConfirmationCount = stats.AwaitingConfirmationCount,
             unreadCount = stats.UnreadCount,
             readCount = stats.ReadCount,
-            cancelledCount = stats.CancelledCount
+            cancelledCount = stats.CancelledCount,
+            channels = statsByChannel
         });
     }
 }

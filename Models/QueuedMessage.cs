@@ -14,6 +14,7 @@ public enum MessageDeliveryStatus
 public sealed class QueuedMessage
 {
     public required string Id { get; init; }
+    public string Channel { get; init; } = TelegramChannels.Ipaja;
     public string MessageType { get; init; } = "text";
     public int TelegramUpdateId { get; init; }
     public int TelegramMessageId { get; init; }

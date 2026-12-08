@@ -1,6 +1,13 @@
 # ServerBot
 
-ASP.NET Core (.NET 10) service that listens for Telegram bot messages and uploaded form images via webhook or long polling, extracts form details and fields from uploaded images using **Gemini**, persists both the image and extracted data in PostgreSQL using **Entity Framework Core** (`serverbot_messages`), and exposes HTTP APIs for clients to fetch messages with their status and mark each message as read.
+ASP.NET Core (.NET 10) service that listens for Telegram bot messages and uploaded form images across two channels (**`ipaja`** and **`itele`**) via webhook or long polling, extracts form details and fields from uploaded images using **Gemini**, persists both the image and extracted data separated by `channel` in PostgreSQL using **Entity Framework Core** (`serverbot_messages`), and exposes HTTP APIs for clients to filter messages by channel, inspect status, and mark each message as read.
+
+## Supported Channels
+
+- `ipaja` — Initial channel (existing messages and legacy `TELEGRAM_*` env vars default to `ipaja`).
+- `itele` — Second channel.
+
+Each channel has its own Telegram bot token, webhook URL, webhook secret, runtime mode (`webhook` or `polling`), and separated records in PostgreSQL (`channel` column on `serverbot_messages`).
 
 ## Message Status Lifecycle
 
@@ -11,15 +18,22 @@ ASP.NET Core (.NET 10) service that listens for Telegram bot messages and upload
 
 ## Configuration (`.env`)
 
-Copy `.env.example` to `.env` (already created locally) and fill in your values:
+Copy `.env.example` to `.env` and fill in your values:
 
 ```env
-TELEGRAM_BOT_TOKEN=your_telegram_bot_token_here
+# Channel 1: ipaja (initial channel)
+TELEGRAM_IPAJA_BOT_TOKEN=your_ipaja_telegram_bot_token_here
+TELEGRAM_IPAJA_WEBHOOK_URL=https://your-domain.example.com/bot/webhook/ipaja
+TELEGRAM_IPAJA_WEBHOOK_SECRET=
+
+# Channel 2: itele
+TELEGRAM_ITELE_BOT_TOKEN=your_itele_telegram_bot_token_here
+TELEGRAM_ITELE_WEBHOOK_URL=https://your-domain.example.com/bot/webhook/itele
+TELEGRAM_ITELE_WEBHOOK_SECRET=
+
 GEMINI_API_KEY=your_gemini_api_key_here
 GEMINI_MODEL=gemini-3-flash-preview
 GEMINI_TIMEOUT_SECONDS=60
-TELEGRAM_WEBHOOK_URL=https://your-domain.example.com
-TELEGRAM_WEBHOOK_SECRET=
 ADMIN_SECRET_TOKEN=change_me_to_a_strong_secret_token
 DB_HOST=localhost
 DB_PORT=5432
@@ -29,6 +43,8 @@ DB_PASSWORD=your_postgres_password_here
 DB_SSL_MODE=Prefer
 ASPNETCORE_URLS=http://localhost:9000
 ```
+
+> If a bare domain is set for a channel's webhook URL (e.g. `https://bot.yourdomain.com`), `/bot/webhook/{channel}` is appended automatically. Legacy `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_URL`, and `TELEGRAM_WEBHOOK_SECRET` are still supported as fallbacks for `ipaja`.
 
 ## Database & EF Core Migrations
 
@@ -72,10 +88,26 @@ docker run --rm -p 9000:9000 --env-file .env -e ASPNETCORE_URLS=http://+:9000 se
 
 ## HTTP API Endpoints
 
-- `GET /messages` — Return all messages with their `status` (`Unread`, `Read`, `AwaitingConfirmation`, `Cancelled`). Supports optional `?status=<status>` and `?limit=<1..1000>` query parameters.
-- `GET /messages/{id}` — Get a single message by ID (e.g. `GET /messages/tg:123456:42`).
-- `GET /messages/unread` — List confirmed/ready messages with status `Unread` (oldest first).
-- `GET /messages/read?limit=50` — List messages already marked as `Read`.
-- `GET /messages/awaiting-confirmation` — List uploaded forms currently waiting for user confirmation on Telegram.
+### Messages (supports `?channel=ipaja` or `?channel=itele`)
+
+- `GET /messages` — Return all messages with their `channel` and `status` (`Unread`, `Read`, `AwaitingConfirmation`, `Cancelled`). Supports optional `?channel=<ipaja|itele>`, `?status=<status>`, and `?limit=<1..1000>`.
+- `GET /messages/{id}` — Get a single message by ID (e.g. `GET /messages/tg:ipaja:123456:42`).
+- `GET /messages/unread?channel=ipaja` — List confirmed/ready messages with status `Unread` (oldest first), optionally filtered by channel.
+- `GET /messages/read?channel=itele&limit=50` — List messages already marked as `Read`, optionally filtered by channel.
+- `GET /messages/awaiting-confirmation?channel=ipaja` — List uploaded forms currently waiting for user confirmation on Telegram, optionally filtered by channel.
 - `POST /messages/{id}/read` (or `PATCH /messages/{id}/read`) — Mark a message as `Read` and record `readAtUtc`.
-- `GET /health` — PostgreSQL status, Telegram status, Gemini status, and message counts by status.
+
+### Bot Configuration & Webhooks
+
+- `GET /bot/status` — Status of both channels (`ipaja` and `itele`).
+- `GET /bot/{channel}/status` — Status of a single channel (`ipaja` or `itele`).
+- `POST /bot/{channel}/token` *(Admin secret required)* — Set the bot token (and optionally `webhookUrl` / `webhookSecret`) for `ipaja` or `itele`, persisted to PostgreSQL (`serverbot_settings`).
+- `POST /bot/token` *(Admin secret required)* — Backward-compatible token endpoint; accepts `{ "token": "...", "channel": "ipaja", "webhookUrl": "...", "webhookSecret": "..." }` (`channel` defaults to `ipaja`).
+- `PUT /bot/{channel}/webhook` (or `POST /bot/{channel}/webhook-config`) *(Admin secret required)* — Configure `{ "webhookUrl": "...", "webhookSecret": "..." }` for `ipaja` or `itele`. Pass an empty `webhookUrl` to clear the webhook and switch to long polling.
+- `POST /bot/{channel}/config` *(Admin secret required)* — Configure `token`, `webhookUrl`, and/or `webhookSecret` in a single request.
+- `POST /bot/webhook/{channel}` — Telegram incoming webhook endpoint for `ipaja` or `itele`.
+- `POST /bot/webhook` — Backward-compatible incoming webhook endpoint (routes to `ipaja`).
+
+### Health
+
+- `GET /health` (optional `?channel=ipaja` or `?channel=itele`) — PostgreSQL status, Telegram status for both channels, Gemini status, overall message counts, and per-channel counts.

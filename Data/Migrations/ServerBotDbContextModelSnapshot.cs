@@ -69,6 +69,13 @@ namespace ServerBot.Data.Migrations
                         .HasColumnType("text")
                         .HasColumnName("caption");
 
+                    b.Property<string>("Channel")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("ipaja")
+                        .HasColumnName("channel");
+
                     b.Property<long>("ChatId")
                         .HasColumnType("bigint")
                         .HasColumnName("chat_id");
@@ -186,9 +193,12 @@ namespace ServerBot.Data.Migrations
                         .HasDatabaseName("idx_serverbot_messages_unread")
                         .HasFilter("status = 'Unread'");
 
-                    b.HasIndex("ChatId", "ConfirmationMessageId")
+                    b.HasIndex("Channel", "ChatId", "ConfirmationMessageId")
                         .HasDatabaseName("idx_serverbot_messages_confirmation_msg")
                         .HasFilter("confirmation_message_id IS NOT NULL");
+
+                    b.HasIndex("Channel", "Status", "ReceivedAtUtc")
+                        .HasDatabaseName("idx_serverbot_messages_channel_status_received");
 
                     b.ToTable("serverbot_messages", (string)null);
                 });

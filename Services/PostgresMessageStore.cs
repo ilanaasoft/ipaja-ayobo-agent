@@ -60,6 +60,7 @@ public sealed class PostgresMessageStore : IMessageStore
     }
 
     public async Task<QueuedMessage?> GetByConfirmationMessageAsync(
+        string channel,
         long chatId,
         int confirmationMessageId,
         CancellationToken cancellationToken = default)
@@ -70,12 +71,14 @@ public sealed class PostgresMessageStore : IMessageStore
         return await db.Messages
             .AsNoTracking()
             .FirstOrDefaultAsync(
-                m => m.ChatId == chatId &&
+                m => m.Channel == channel &&
+                     m.ChatId == chatId &&
                      (m.ConfirmationMessageId == confirmationMessageId || m.TelegramMessageId == confirmationMessageId),
                 cancellationToken);
     }
 
     public async Task<QueuedMessage?> GetLatestAwaitingConfirmationForUserAsync(
+        string channel,
         long chatId,
         long? senderId,
         CancellationToken cancellationToken = default)
@@ -85,7 +88,8 @@ public sealed class PostgresMessageStore : IMessageStore
 
         return await db.Messages
             .AsNoTracking()
-            .Where(m => m.ChatId == chatId &&
+            .Where(m => m.Channel == channel &&
+                        m.ChatId == chatId &&
                         m.MessageType == "image_form" &&
                         m.Status == MessageDeliveryStatus.AwaitingConfirmation &&
                         (senderId == null || m.SenderId == null || m.SenderId == senderId))
@@ -96,12 +100,18 @@ public sealed class PostgresMessageStore : IMessageStore
     public async Task<IReadOnlyList<QueuedMessage>> GetAllAsync(
         MessageDeliveryStatus? status = null,
         int? limit = null,
+        string? channel = null,
         CancellationToken cancellationToken = default)
     {
         await _database.EnsureMigratedAsync(cancellationToken);
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
 
         IQueryable<QueuedMessage> query = db.Messages.AsNoTracking();
+
+        if (!string.IsNullOrWhiteSpace(channel))
+        {
+            query = query.Where(m => m.Channel == channel);
+        }
 
         if (status.HasValue)
         {
@@ -122,39 +132,67 @@ public sealed class PostgresMessageStore : IMessageStore
         return await query.ToListAsync(cancellationToken);
     }
 
-    public async Task<IReadOnlyList<QueuedMessage>> GetAwaitingConfirmationAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<QueuedMessage>> GetAwaitingConfirmationAsync(
+        string? channel = null,
+        CancellationToken cancellationToken = default)
     {
         await _database.EnsureMigratedAsync(cancellationToken);
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
 
-        return await db.Messages
+        IQueryable<QueuedMessage> query = db.Messages
             .AsNoTracking()
-            .Where(m => m.Status == MessageDeliveryStatus.AwaitingConfirmation)
+            .Where(m => m.Status == MessageDeliveryStatus.AwaitingConfirmation);
+
+        if (!string.IsNullOrWhiteSpace(channel))
+        {
+            query = query.Where(m => m.Channel == channel);
+        }
+
+        return await query
             .OrderByDescending(m => m.ReceivedAtUtc)
             .ToListAsync(cancellationToken);
     }
 
-    public async Task<IReadOnlyList<QueuedMessage>> GetUnreadAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<QueuedMessage>> GetUnreadAsync(
+        string? channel = null,
+        CancellationToken cancellationToken = default)
     {
         await _database.EnsureMigratedAsync(cancellationToken);
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
 
-        return await db.Messages
+        IQueryable<QueuedMessage> query = db.Messages
             .AsNoTracking()
             .Where(m => m.Status == MessageDeliveryStatus.Unread &&
-                        (m.MessageType != "image_form" || m.ConfirmedAtUtc != null))
+                        (m.MessageType != "image_form" || m.ConfirmedAtUtc != null));
+
+        if (!string.IsNullOrWhiteSpace(channel))
+        {
+            query = query.Where(m => m.Channel == channel);
+        }
+
+        return await query
             .OrderBy(m => m.ReceivedAtUtc)
             .ToListAsync(cancellationToken);
     }
 
-    public async Task<IReadOnlyList<QueuedMessage>> GetReadAsync(int limit = 50, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<QueuedMessage>> GetReadAsync(
+        int limit = 50,
+        string? channel = null,
+        CancellationToken cancellationToken = default)
     {
         await _database.EnsureMigratedAsync(cancellationToken);
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
 
-        return await db.Messages
+        IQueryable<QueuedMessage> query = db.Messages
             .AsNoTracking()
-            .Where(m => m.Status == MessageDeliveryStatus.Read)
+            .Where(m => m.Status == MessageDeliveryStatus.Read);
+
+        if (!string.IsNullOrWhiteSpace(channel))
+        {
+            query = query.Where(m => m.Channel == channel);
+        }
+
+        return await query
             .OrderByDescending(m => m.ReadAtUtc)
             .ThenByDescending(m => m.ReceivedAtUtc)
             .Take(Math.Max(1, limit))
@@ -325,14 +363,20 @@ public sealed class PostgresMessageStore : IMessageStore
         return new MarkAsReadResult(MarkAsReadOutcome.MarkedAsRead, entity);
     }
 
-    public async Task<QueueStats> GetStatsAsync(CancellationToken cancellationToken = default)
+    public async Task<QueueStats> GetStatsAsync(string? channel = null, CancellationToken cancellationToken = default)
     {
         try
         {
             await _database.EnsureMigratedAsync(cancellationToken);
             await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
 
-            var counts = await db.Messages
+            IQueryable<QueuedMessage> query = db.Messages;
+            if (!string.IsNullOrWhiteSpace(channel))
+            {
+                query = query.Where(m => m.Channel == channel);
+            }
+
+            var counts = await query
                 .GroupBy(m => m.Status)
                 .Select(g => new { Status = g.Key, Count = g.LongCount() })
                 .ToListAsync(cancellationToken);
@@ -348,5 +392,40 @@ public sealed class PostgresMessageStore : IMessageStore
             _logger.LogDebug(ex, "Could not query queue stats from PostgreSQL.");
             return new QueueStats(0, 0, 0, 0);
         }
+    }
+
+    public async Task<IReadOnlyDictionary<string, QueueStats>> GetStatsByChannelAsync(CancellationToken cancellationToken = default)
+    {
+        var result = new Dictionary<string, QueueStats>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ch in TelegramChannels.All)
+        {
+            result[ch] = new QueueStats(0, 0, 0, 0);
+        }
+
+        try
+        {
+            await _database.EnsureMigratedAsync(cancellationToken);
+            await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
+
+            var counts = await db.Messages
+                .GroupBy(m => new { m.Channel, m.Status })
+                .Select(g => new { g.Key.Channel, g.Key.Status, Count = g.LongCount() })
+                .ToListAsync(cancellationToken);
+
+            foreach (var group in counts.GroupBy(x => x.Channel, StringComparer.OrdinalIgnoreCase))
+            {
+                var awaitingConfirmation = group.FirstOrDefault(x => x.Status == MessageDeliveryStatus.AwaitingConfirmation)?.Count ?? 0L;
+                var unread = group.FirstOrDefault(x => x.Status == MessageDeliveryStatus.Unread)?.Count ?? 0L;
+                var read = group.FirstOrDefault(x => x.Status == MessageDeliveryStatus.Read)?.Count ?? 0L;
+                var cancelled = group.FirstOrDefault(x => x.Status == MessageDeliveryStatus.Cancelled)?.Count ?? 0L;
+                result[group.Key] = new QueueStats(awaitingConfirmation, unread, read, cancelled);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not query per-channel queue stats from PostgreSQL.");
+        }
+
+        return result;
     }
 }

@@ -71,6 +71,11 @@ public sealed class ServerBotDbContext : DbContext
                 .HasColumnName("id")
                 .IsRequired();
 
+            entity.Property(e => e.Channel)
+                .HasColumnName("channel")
+                .HasDefaultValue(TelegramChannels.Ipaja)
+                .IsRequired();
+
             entity.Property(e => e.MessageType)
                 .HasColumnName("message_type")
                 .HasDefaultValue("text")
@@ -177,11 +182,14 @@ public sealed class ServerBotDbContext : DbContext
             entity.Property(e => e.AckResponse)
                 .HasColumnName("ack_response");
 
+            entity.HasIndex(e => new { e.Channel, e.Status, e.ReceivedAtUtc })
+                .HasDatabaseName("idx_serverbot_messages_channel_status_received");
+
             entity.HasIndex(e => e.ReceivedAtUtc)
                 .HasDatabaseName("idx_serverbot_messages_unread")
                 .HasFilter("status = 'Unread'");
 
-            entity.HasIndex(e => new { e.ChatId, e.ConfirmationMessageId })
+            entity.HasIndex(e => new { e.Channel, e.ChatId, e.ConfirmationMessageId })
                 .HasDatabaseName("idx_serverbot_messages_confirmation_msg")
                 .HasFilter("confirmation_message_id IS NOT NULL");
 
